@@ -125,7 +125,14 @@ extern "C" {
         // can be called multiple times for the same tensor: the longest lifetime applies
         void (*add_alloc_dep)(void * user_data, struct ggml_tensor * tensor, struct ggml_tensor * until);
         void * user_data;
+        // the graph is only split - which backend takes what, as a probe of a fused op's support asks -, and will
+        // not be allocated or computed
+        bool split_only;
     };
+
+    // whether the backends of a registry read GGML_TENSOR_FLAG_SPLIT_OUTPUT, which the scheduler then sets
+    // (ggml_backend_reg_get_proc_address(reg, "ggml_backend_reads_split_outputs"))
+    typedef bool (*ggml_backend_reads_split_outputs_t)(void);
 
     struct ggml_backend_i {
         const char * (*get_name)(ggml_backend_t backend);

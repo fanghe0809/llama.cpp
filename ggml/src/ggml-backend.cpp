@@ -1238,6 +1238,10 @@ struct ggml_backend_sched {
 
     bool op_offload;
 
+    // a backend reads GGML_TENSOR_FLAG_SPLIT_OUTPUT (its registry's "ggml_backend_reads_split_outputs" says so):
+    // the splits' outputs are marked
+    bool mark_split_outputs;
+
     int debug;
 
     // graph size of the current and the previous scheduling, used by the realloc callback and for debugging
@@ -1480,7 +1484,7 @@ static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, stru
 }
 
 // assigns backends to ops and splits the graph into subgraphs that can be computed on the same backend
-void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
+static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, struct ggml_cgraph * graph, bool split_only) {
     // reset splits
     sched->n_splits = 0;
     sched->n_graph_inputs = 0;
@@ -1894,11 +1898,46 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             }
         },
         /* .user_data     = */ &alloc_deps,
+        /* .split_only    = */ split_only,
     };
+
+    // the nodes a later split reads, directly or through a view: what a split hands on, whatever memory the
+    // allocator leaves alive after it (a backend that compiles its splits writes those, and no more)
+    if (sched->mark_split_outputs) {
+        std::unordered_map<const ggml_tensor *, int> split_of;
+        for (int i = 0; i < sched->n_splits; i++) {
+            for (int j = sched->splits[i].i_start; j < sched->splits[i].i_end; j++) {
+                graph->nodes[j]->flags &= ~GGML_TENSOR_FLAG_SPLIT_OUTPUT;
+                split_of[graph->nodes[j]] = i;
+            }
+        }
+        const auto read = [&](ggml_tensor * t, int reader) {
+            for (ggml_tensor * x : { t, t ? t->view_src : nullptr }) {
+                auto it = x ? split_of.find(x) : split_of.end();
+                if (it != split_of.end() && it->second < reader) {
+                    x->flags |= GGML_TENSOR_FLAG_SPLIT_OUTPUT;
+                }
+            }
+        };
+        for (int i = 0; i < sched->n_splits; i++) {
+            for (int j = sched->splits[i].i_start; j < sched->splits[i].i_end; j++) {
+                ggml_tensor * node = graph->nodes[j];
+                read(node->view_src, i);
+                for (ggml_tensor * src : node->src) {
+                    read(src, i);
+                }
+            }
+            // and what it reads through the copies the scheduler makes for it (its nodes read the copies)
+            for (int j = 0; j < sched->splits[i].n_inputs; j++) {
+                read(sched->splits[i].inputs[j], i);
+            }
+        }
+    }
 
     for (int i = 0; i < sched->n_splits; i++) {
         struct ggml_backend_sched_split * split = &sched->splits[i];
         split->graph = ggml_graph_view(graph, split->i_start, split->i_end);
+        split->graph.from_sched = sched->mark_split_outputs;
 
         ggml_backend_graph_optimize(sched->backends[split->backend_id], &split->graph, &opt_params);
     }
@@ -2362,6 +2401,12 @@ ggml_backend_sched_t ggml_backend_sched_new(
                 sched->events[b][c] = ggml_backend_event_new(backends[b]->device);
             }
         }
+
+        ggml_backend_dev_t dev = ggml_backend_get_device(backends[b]);
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        auto reads_split_outputs = reg ? (ggml_backend_reads_split_outputs_t)
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_reads_split_outputs") : nullptr;
+        sched->mark_split_outputs |= reads_split_outputs != nullptr && reads_split_outputs();
     }
 
     sched->galloc = ggml_gallocr_new_n(sched->bufts, n_backends);
@@ -2416,6 +2461,10 @@ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
     sched->is_alloc = false;
 }
 
+void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
+    ggml_backend_sched_split_graph_impl(sched, graph, /*split_only =*/ true);
+}
+
 void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph, size_t * sizes) {
     GGML_ASSERT(sched);
     GGML_ASSERT((int)sched->hash_set.size >= measure_graph->n_nodes + measure_graph->n_leafs);
@@ -2436,7 +2485,7 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
 
     ggml_backend_sched_synchronize(sched);
 
-    ggml_backend_sched_split_graph(sched, measure_graph);
+    ggml_backend_sched_split_graph_impl(sched, measure_graph, /*split_only =*/ false);
 
     if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
         return false;
@@ -2455,7 +2504,7 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
     sched->cur_copy = sched->next_copy;
     sched->next_copy = (sched->next_copy + 1) % sched->n_copies;
 
-    ggml_backend_sched_split_graph(sched, graph);
+    ggml_backend_sched_split_graph_impl(sched, graph, /*split_only =*/ false);
 
     if (!ggml_backend_sched_alloc_splits(sched)) {
         return false;
